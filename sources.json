@@ -166,5 +166,41 @@
     "url": "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
     "type": "whitelist_focused",
     "enabled": true
+  },
+  {
+    "name": "Diversan313/alive_bl",
+    "url": "https://raw.githubusercontent.com/Diversan313/apex-parser/main/subs/main/alive_bl.txt",
+    "type": "blacklist_focused",
+    "enabled": true
+  },
+  {
+    "name": "indelingDanil/reality",
+    "url": "https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/reality.txt",
+    "type": "blacklist_focused",
+    "enabled": true
+  },
+  {
+    "name": "indelingDanil/vless",
+    "url": "https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/vless.txt",
+    "type": "blacklist_focused",
+    "enabled": true
+  },
+  {
+    "name": "wlunlocker/blacklist_all",
+    "url": "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/blacklist_all.txt",
+    "type": "blacklist_focused",
+    "enabled": true
+  },
+  {
+    "name": "wlunlocker/blacklist_vpn1",
+    "url": "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/blacklist_vpn1.txt",
+    "type": "blacklist_focused",
+    "enabled": true
+  },
+  {
+    "name": "kasesm/vless_raw",
+    "url": "https://raw.githubusercontent.com/kasesm/Free-Config/main/vless_raw.txt",
+    "type": "blacklist_focused",
+    "enabled": true
   }
 ]

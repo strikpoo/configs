@@ -579,7 +579,7 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
 
     # 2. Формируем пул кандидатов Black-List + White-List (не-xHTTP) для быстрого прохода Sing-Box
     bl_candidates = [n for n in tcp_alive_nodes if is_valid_blacklist_node(n)]
-    bl_candidates.sort(key=lambda x: (not x.is_blacklist_source, get_bl_rank(x), x.tcp_ping or 999.0))
+    bl_candidates.sort(key=lambda x: (get_bl_rank(x), not x.is_blacklist_source, x.tcp_ping or 999.0))
     from config import MAX_BL_TEST_NODES
     bl_test_nodes = bl_candidates[:MAX_BL_TEST_NODES]
 
@@ -652,11 +652,12 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
     # без дублей IP (1 на IP в первом проходе, до 2 на IP только если уникальных IP мало)
     wl_extra_for_xray = [n for n in wl_sb_candidates if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved][:160]
     bl_pool = [n for n in bl_test_nodes if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved]
-    bl_pool.sort(key=lambda x: (not x.is_blacklist_source, get_bl_rank(x), x.tcp_ping or 999.0))
+    bl_pool.sort(key=lambda x: (get_bl_rank(x), not x.is_blacklist_source, x.tcp_ping or 999.0))
 
     bl_direct_for_xray = []
     bl_xr_overflow = []
     bl_cf_added = 0
+    bl_cf_sni_cnt = {}
     bl_ip_cnt = {}
     seen_bl_rkey = set()
     xray_bl_limit = 525
@@ -667,8 +668,11 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
         seen_bl_rkey.add(rk)
         rip = resolve_to_ip(n.host).lower()
         is_cf = is_cloudflare_ip(rip)
-        if is_cf and bl_cf_added >= 80:
-            continue
+        if is_cf:
+            cf_sni = (n.sni or n.params.get("host") or n.host).lower().strip()
+            if bl_cf_added >= 40 or bl_cf_sni_cnt.get(cf_sni, 0) >= 2:
+                continue
+            bl_cf_sni_cnt[cf_sni] = bl_cf_sni_cnt.get(cf_sni, 0) + 1
         c = bl_ip_cnt.get(rip, 0)
         if c < 1:
             bl_direct_for_xray.append(n)

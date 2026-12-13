@@ -562,26 +562,31 @@ def classify_nodes(
     if len(fast_enough_bl) >= 12:
         dedup_bl_candidates = [it for it in dedup_bl_candidates if (not it[2]) or (0 < it[1] <= 4500.0)]
 
-    # Максимум 1 конфиг на один физический IP и до 2 на одну /16 подсеть (чтобы одна серия хостов не забивала топ)
+    # Максимум 1 конфиг на один физический IP, до 2 на одну /16 подсеть и жесткий лимит Cloudflare (до 3 шт и 1 на worker-SNI)
     bl_limit = 20
-    cf_limit = 5
+    cf_limit = 3
     selected_bl = []
     cf_overflow = []
     subnet_overflow = []
     overflow_bl = []
     ip_counts: Dict[str, int] = {}
     subnet_counts: Dict[str, int] = {}
+    cf_sni_counts: Dict[str, int] = {}
     cf_count = 0
     for item in dedup_bl_candidates:
         r_ip = resolve_to_ip(item[0].host).lower()
         is_cf = is_cloudflare_ip(r_ip)
+        cf_host_key = (item[0].sni or item[0].params.get("host") or item[0].host).lower().strip()
         cnt = ip_counts.get(r_ip, 0)
         parts = r_ip.split(".")
         prefix16 = f"{parts[0]}.{parts[1]}" if len(parts) == 4 and all(p.isdigit() for p in parts) else r_ip
         if cnt < 1:
-            if is_cf and cf_count >= cf_limit:
-                cf_overflow.append(item)
-                continue
+            if is_cf:
+                if cf_sni_counts.get(cf_host_key, 0) >= 1:
+                    continue
+                if cf_count >= cf_limit:
+                    cf_overflow.append(item)
+                    continue
             if not is_cf and subnet_counts.get(prefix16, 0) >= 2:
                 subnet_overflow.append(item)
                 continue
@@ -591,6 +596,7 @@ def classify_nodes(
                 subnet_counts[prefix16] = subnet_counts.get(prefix16, 0) + 1
             if is_cf:
                 cf_count += 1
+                cf_sni_counts[cf_host_key] = cf_sni_counts.get(cf_host_key, 0) + 1
             if len(selected_bl) >= bl_limit:
                 break
         else:
@@ -601,8 +607,16 @@ def classify_nodes(
             selected_bl.append(item)
             if len(selected_bl) >= bl_limit:
                 break
-    if len(selected_bl) < bl_limit:
-        selected_bl.extend(cf_overflow[:(bl_limit - len(selected_bl))])
+    if len(selected_bl) < 10 and cf_count < 4:
+        for item in cf_overflow:
+            cf_host_key = (item[0].sni or item[0].params.get("host") or item[0].host).lower().strip()
+            if cf_sni_counts.get(cf_host_key, 0) >= 1:
+                continue
+            selected_bl.append(item)
+            cf_count += 1
+            cf_sni_counts[cf_host_key] = 1
+            if len(selected_bl) >= 10 or cf_count >= 4:
+                break
     if len(selected_bl) < 8:
         for item in overflow_bl:
             r_ip = resolve_to_ip(item[0].host).lower()
