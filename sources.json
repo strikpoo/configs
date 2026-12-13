@@ -3,7 +3,7 @@
     "name": "vpn.akres.fun/bwl",
     "url": "https://vpn.akres.fun/bwl",
     "type": "blacklist_focused",
-    "enabled": true
+    "enabled": false
   },
   {
     "name": "sub.vlessfo.ru/working",
@@ -45,7 +45,7 @@
     "name": "solovyov-jenya2004 (all_subs)",
     "url": "https://raw.githubusercontent.com/solovyov-jenya2004/all_subs/main/final_sorted",
     "type": "whitelist_focused",
-    "enabled": true
+    "enabled": false
   },
   {
     "name": "etoneya.su/whitelist",
@@ -152,6 +152,18 @@
   {
     "name": "ByeWhiteLists2",
     "url": "https://raw.githubusercontent.com/ByeWhiteLists/ByeWhiteLists2/refs/heads/main/ByeWhiteLists2.txt",
+    "type": "whitelist_focused",
+    "enabled": true
+  },
+  {
+    "name": "zieng2/wl_universal",
+    "url": "https://raw.githubusercontent.com/zieng2/wl/refs/heads/main/vless_universal.txt",
+    "type": "whitelist_focused",
+    "enabled": true
+  },
+  {
+    "name": "zieng2/wl_lite",
+    "url": "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
     "type": "whitelist_focused",
     "enabled": true
   }

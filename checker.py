@@ -46,6 +46,25 @@ def get_free_port() -> int:
         return s.getsockname()[1]
 
 
+def _get_free_ports(count: int) -> List[int]:
+    """Выделяет count гарантированно различных свободных локальных портов без коллизий."""
+    sockets = []
+    ports = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(('127.0.0.1', 0))
+            sockets.append(s)
+            ports.append(s.getsockname()[1])
+    finally:
+        for s in sockets:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return ports
+
+
 async def check_tcp_single(sem: asyncio.Semaphore, node: ProxyNode) -> Tuple[ProxyNode, bool, float]:
     """Быстрая сокет-проверка доступности порта (Stage 1) с увеличенным тайм-аутом для ТСПУ-подсетей."""
     timeout = max(TCP_CHECK_TIMEOUT, 2.0) if is_tspu_cidr(node.host) else TCP_CHECK_TIMEOUT
@@ -247,6 +266,17 @@ def is_valid_reality_key(pbk_raw: str) -> bool:
     return False
 
 
+def _sanitize_extra_json(obj):
+    """Приводит целые float-значения (напр. 20.0) к int, чтобы Xray не падал на int64 полях extra.xmux."""
+    if isinstance(obj, dict):
+        return {k: _sanitize_extra_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_extra_json(v) for v in obj]
+    if isinstance(obj, float) and obj.is_integer():
+        return int(obj)
+    return obj
+
+
 def _build_xray_outbound(n: ProxyNode, tag_out: str) -> Optional[dict]:
     """Формирует VLESS outbound для Xray-core (>= 25.x) с поддержкой tcp/raw, xhttp, grpc и ws."""
     if n.protocol != "vless":
@@ -283,7 +313,7 @@ def _build_xray_outbound(n: ProxyNode, tag_out: str) -> Optional[dict]:
         }
         if n.params.get("extra"):
             try:
-                xs["extra"] = json.loads(n.params["extra"])
+                xs["extra"] = _sanitize_extra_json(json.loads(n.params["extra"]))
             except Exception:
                 pass
         stream["xhttpSettings"] = xs
@@ -333,14 +363,14 @@ def _run_xray_chunk(
     """Запуск одного чанка узлов в Xray-core с автоделением при сбойном конфиге."""
     if not chunk:
         return []
-    base_port = get_free_port() + 50
+    ports = _get_free_ports(len(chunk))
     inbounds = []
     outbounds = []
     rules = []
     test_map = []
 
     for i, (n, ob) in enumerate(chunk):
-        port = base_port + i
+        port = ports[i]
         tag_in = f"in_{i}"
         ob_copy = dict(ob)
         ob_copy["tag"] = f"out_{i}"
@@ -349,7 +379,7 @@ def _run_xray_chunk(
         rules.append({"type": "field", "inboundTag": [tag_in], "outboundTag": ob_copy["tag"]})
         test_map.append((n, port))
 
-    temp_cfg = Path(tempfile.gettempdir()) / f"xray_wl_{base_port}.json"
+    temp_cfg = Path(tempfile.gettempdir()) / f"xray_wl_{ports[0]}.json"
     cfg = {"log": {"loglevel": "error"}, "inbounds": inbounds, "outbounds": outbounds, "routing": {"rules": rules}}
     with open(temp_cfg, "w", encoding="utf-8") as f:
         json.dump(cfg, f)
@@ -368,7 +398,7 @@ def _run_xray_chunk(
         logger.warning(f"Xray пропустил сбойный узел {chunk[0][0].host}:{chunk[0][0].port} ({err.strip()[-160:]})")
         return []
 
-    eff_timeout = req_timeout if req_timeout is not None else max(URL_TEST_TIMEOUT + 0.5, 6.5)
+    eff_timeout = req_timeout if req_timeout is not None else max(URL_TEST_TIMEOUT + 1.0, 5.5)
 
     def check_node(item):
         node, port = item
@@ -389,7 +419,7 @@ def _run_xray_chunk(
 
     alive: List[Tuple[ProxyNode, float]] = []
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(test_map), 25)) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(test_map), 35)) as executor:
             for res in executor.map(check_node, test_map):
                 if res:
                     node, delay = res
@@ -424,6 +454,7 @@ def run_xray_urltest(
     test_url: str = URL_TEST_ENDPOINT,
     req_timeout: Optional[float] = None,
     checks: int = 1,
+    label: str = "ЧС",
 ) -> List[Tuple[ProxyNode, float]]:
     """
     Тестирование узлов (xHTTP, TCP/RAW, gRPC, WS) через нативное ядро Xray-core (>= 25.x).
@@ -454,7 +485,7 @@ def run_xray_urltest(
     if checks == 1:
         logger.info(f"Xray URL-тест завершен: проверено {len(prepared)} узлов, РАБОТАЮТ: {len(alive)} серверов!")
     else:
-        logger.info(f"Контрольный тест ЧС (2/2 gstatic <= {req_timeout or 2.8}с): {len(alive)} стабильных из {len(prepared)} кандидатов")
+        logger.info(f"Контрольный тест {label} ({checks}/{checks} gstatic <= {req_timeout or 3.5}с): {len(alive)} стабильных из {len(prepared)} кандидатов")
     return alive
 
 
@@ -536,11 +567,19 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
         logger.warning("Ни один узел не ответил на TCP-пинг!")
         return [], []
 
+    # Параллельный предрезолв доменов TCP-живых узлов для точного определения Cloudflare и дубликатов IP
+    def _pre_resolve():
+        hosts = list({n.host.strip() for n in tcp_alive_nodes if n.host})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+            list(ex.map(resolve_to_ip, hosts))
+
+    await asyncio.to_thread(_pre_resolve)
+
     from filter import is_valid_blacklist_node, get_bl_rank, get_wl_rank, is_cloudflare_ip
 
-    # 2. Формируем пул кандидатов Black-List + White-List (не-xHTTP) для глубокого URL-теста через Sing-Box
+    # 2. Формируем пул кандидатов Black-List + White-List (не-xHTTP) для быстрого прохода Sing-Box
     bl_candidates = [n for n in tcp_alive_nodes if is_valid_blacklist_node(n)]
-    bl_candidates.sort(key=lambda x: (get_bl_rank(x), x.tcp_ping or 999.0))
+    bl_candidates.sort(key=lambda x: (not x.is_blacklist_source, get_bl_rank(x), x.tcp_ping or 999.0))
     from config import MAX_BL_TEST_NODES
     bl_test_nodes = bl_candidates[:MAX_BL_TEST_NODES]
 
@@ -550,16 +589,42 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
     ]
     wl_sb_candidates.sort(key=lambda x: (get_wl_rank(x), x.tcp_ping or 999.0))
 
-    # Объединяем без дубликатов для единого прогона Sing-Box (xHTTP отправляем напрямую в Xray)
-    bl_sb_nodes = [n for n in bl_test_nodes if n.params.get("type", "tcp").lower() not in ("xhttp", "splithttp")]
+    def _resolved_node_key(n: ProxyNode) -> str:
+        rip = resolve_to_ip(n.host).lower()
+        net = n.params.get("type", "tcp").strip().lower()
+        if net in ("raw", ""):
+            net = "tcp"
+        elif net == "splithttp":
+            net = "xhttp"
+        auth = n.uuid.strip().lower() or n.params.get("pbk", "").strip()
+        return f"{n.protocol}@{rip}:{n.port}@{auth}@{net}"
+
+    # Объединяем без дубликатов IP для единого прогона Sing-Box (xHTTP отправляем напрямую в Xray)
+    bl_sb_nodes = []
+    seen_sb_ips = set()
+    seen_sb_bl_rkeys = set()
+    for n in bl_test_nodes:
+        if n.params.get("type", "tcp").lower() in ("xhttp", "splithttp"):
+            continue
+        rk = _resolved_node_key(n)
+        rip = resolve_to_ip(n.host).lower()
+        if rk in seen_sb_bl_rkeys or rip in seen_sb_ips:
+            continue
+        seen_sb_bl_rkeys.add(rk)
+        seen_sb_ips.add(rip)
+        bl_sb_nodes.append(n)
+        if len(bl_sb_nodes) >= 260:
+            break
+
     sb_combined = []
     seen_sb = set()
-    for n in bl_sb_nodes + wl_sb_candidates[:400]:
+    seen_sb_bl = {n.unique_key for n in bl_sb_nodes}
+    for n in bl_sb_nodes + wl_sb_candidates[:280]:
         if n.unique_key not in seen_sb:
             seen_sb.add(n.unique_key)
             sb_combined.append(n)
 
-    # 3. White-List кандидаты для Xray-core (>= 25.x): все xHTTP + топовые non-xHTTP (которые мог отсеять Sing-Box)
+    # 3. White-List кандидаты для Xray-core (>= 25.x): все xHTTP + топовые non-xHTTP
     xhttp_candidates = [
         n for n in tcp_alive_nodes
         if n.params.get("type", "").lower() in ("xhttp", "splithttp") and get_wl_rank(n) < 10
@@ -567,46 +632,61 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
     xhttp_candidates.sort(key=lambda x: (get_wl_rank(x), x.tcp_ping or 999.0))
     xhttp_nodes = xhttp_candidates[:90]
 
-    logger.info(f"На глубокий URL-тест отправлено: Sing-Box (BL+WL): {len(sb_combined)} шт, Xray (WL + BL-добор): до {len(xhttp_nodes) + 250} шт")
+    logger.info(f"На глубокий URL-тест отправлено: Sing-Box (BL+WL): {len(sb_combined)} шт, Xray (WL + BL-добор): до {len(xhttp_nodes) + 525} шт")
 
     results: List[Tuple[ProxyNode, float]] = []
     seen_res = set()
+    seen_res_resolved = set()
 
     # Запуск параллельного тестирования Sing-Box
     if sb_combined:
         sb_alive = await asyncio.to_thread(run_singbox_urltest, sb_combined)
         for n, d in sb_alive:
-            if n.unique_key not in seen_res:
+            rk = _resolved_node_key(n)
+            if n.unique_key not in seen_res and rk not in seen_res_resolved:
                 seen_res.add(n.unique_key)
+                seen_res_resolved.add(rk)
                 results.append((n, d))
 
-    # Запуск Xray для всех xHTTP, не прошедших Sing-Box White-List кандидатов и добора Black-List
-    # Ограничиваем дубли одного resolved IP в Xray-доборе, включая запасные Cloudflare (<= 1 на IP)
-    wl_extra_for_xray = [n for n in wl_sb_candidates if n.unique_key not in seen_res][:200]
-    bl_pool = [n for n in bl_test_nodes if n.unique_key not in seen_res]
-    bl_pool.sort(key=lambda x: (get_bl_rank(x), x.tcp_ping or 999.0))
+    # Подготовка очереди Xray для ЧС: берем топовые по рангу (включая непробитые Sing-Box'ом Reality узлы),
+    # без дублей IP (1 на IP в первом проходе, до 2 на IP только если уникальных IP мало)
+    wl_extra_for_xray = [n for n in wl_sb_candidates if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved][:160]
+    bl_pool = [n for n in bl_test_nodes if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved]
+    bl_pool.sort(key=lambda x: (not x.is_blacklist_source, get_bl_rank(x), x.tcp_ping or 999.0))
+
     bl_direct_for_xray = []
     bl_xr_overflow = []
     bl_cf_added = 0
     bl_ip_cnt = {}
+    seen_bl_rkey = set()
+    xray_bl_limit = 525
     for n in bl_pool:
+        rk = _resolved_node_key(n)
+        if rk in seen_bl_rkey:
+            continue
+        seen_bl_rkey.add(rk)
         rip = resolve_to_ip(n.host).lower()
         is_cf = is_cloudflare_ip(rip)
-        cap = 1 if is_cf else 2
-        if is_cf and bl_cf_added >= 35:
+        if is_cf and bl_cf_added >= 80:
             continue
         c = bl_ip_cnt.get(rip, 0)
-        if c < cap:
+        if c < 1:
             bl_direct_for_xray.append(n)
-            bl_ip_cnt[rip] = c + 1
+            bl_ip_cnt[rip] = 1
             if is_cf:
                 bl_cf_added += 1
-            if len(bl_direct_for_xray) >= 270:
+            if len(bl_direct_for_xray) >= xray_bl_limit:
                 break
         else:
             bl_xr_overflow.append(n)
-    if len(bl_direct_for_xray) < 270:
-        bl_direct_for_xray.extend(bl_xr_overflow[:(270 - len(bl_direct_for_xray))])
+    if len(bl_direct_for_xray) < xray_bl_limit:
+        for n in bl_xr_overflow:
+            rip = resolve_to_ip(n.host).lower()
+            if bl_ip_cnt.get(rip, 0) < 2:
+                bl_direct_for_xray.append(n)
+                bl_ip_cnt[rip] = bl_ip_cnt.get(rip, 0) + 1
+                if len(bl_direct_for_xray) >= xray_bl_limit:
+                    break
 
     xray_queue = []
     seen_xr = set()
@@ -615,33 +695,58 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
             seen_xr.add(n.unique_key)
             xray_queue.append(n)
     if xray_queue:
-        xray_alive = await asyncio.to_thread(run_xray_urltest, xray_queue, 600)
+        xray_alive = await asyncio.to_thread(run_xray_urltest, xray_queue, len(xray_queue))
         for n, d in xray_alive:
-            if n.unique_key not in seen_res:
+            rk = _resolved_node_key(n)
+            if n.unique_key not in seen_res and rk not in seen_res_resolved:
                 seen_res.add(n.unique_key)
+                seen_res_resolved.add(rk)
                 results.append((n, d))
 
-    # Контрольный двойной тест ЧС через Xray по gstatic.com/generate_204 (2/2 <= 2.8с), как проверяют INCY/Happ на телефоне
-    bl_survivors = [n for n, _ in results if is_valid_blacklist_node(n)]
+    # Контрольный двойной тест ЧС через Xray по gstatic.com/generate_204 (2/2 <= 3.5с)
+    bl_survivors = [n for n, d in results if is_valid_blacklist_node(n) and d <= 6000.0]
     if bl_survivors and _resolve_xray_bin():
         stable_bl = await asyncio.to_thread(
             run_xray_urltest,
             bl_survivors,
             len(bl_survivors),
             "https://www.gstatic.com/generate_204",
-            2.8,
+            3.5,
             2,
+            "ЧС",
         )
         stable_map = {n.unique_key: d for n, d in stable_bl}
-        if stable_map:
-            updated_results = []
-            for n, d in results:
-                if n.unique_key in stable_map:
-                    n.bl_verified = True
-                    updated_results.append((n, stable_map[n.unique_key]))
-                else:
-                    updated_results.append((n, d))
-            results = updated_results
+        bl_survivor_keys = {n.unique_key for n in bl_survivors}
+        updated_results = []
+        for n, d in results:
+            if n.unique_key in stable_map:
+                n.bl_verified = True
+                updated_results.append((n, stable_map[n.unique_key]))
+            else:
+                if n.unique_key in bl_survivor_keys:
+                    n.bl_recheck_failed = True
+                updated_results.append((n, d))
+        results = updated_results
+
+    # Контрольный двойной тест БС (отсекает случайные одиночные срабатывания)
+    wl_survivors = [n for n, d in results if get_wl_rank(n) < 10 and d <= 6000.0]
+    if wl_survivors and _resolve_xray_bin():
+        stable_wl = await asyncio.to_thread(
+            run_xray_urltest,
+            wl_survivors,
+            len(wl_survivors),
+            "https://www.gstatic.com/generate_204",
+            4.0,
+            2,
+            "БС",
+        )
+        stable_wl_map = {n.unique_key: d for n, d in stable_wl}
+        wl_survivor_keys = {n.unique_key for n in wl_survivors}
+        for n, _ in results:
+            if n.unique_key in stable_wl_map:
+                n.wl_verified = True
+            elif n.unique_key in wl_survivor_keys:
+                n.wl_recheck_failed = True
 
     if os.name != "nt" and results:
         results = await asyncio.to_thread(verify_ru_reachability_checkhost, results)

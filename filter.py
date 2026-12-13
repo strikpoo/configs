@@ -8,7 +8,7 @@ import ipaddress
 import logging
 import urllib.request
 from typing import List, Tuple, Dict, Set
-from parser import ProxyNode, resolve_to_ip
+from parser import ProxyNode, resolve_to_ip, _DNS_CACHE
 from config import RU_WHITE_SNI
 from geo import resolve_nodes_countries, format_country_label
 
@@ -296,13 +296,14 @@ def is_valid_blacklist_node(node: ProxyNode) -> bool:
         return False
 
     # Исключаем Fastly и облачные подсети, массово заблокированные РКН в РФ (IBM/Alibaba/Oracle)
+    cached_ip = _DNS_CACHE.get(node.host.strip(), "").lower()
     bad_markers = (
         "fastly", "199.232.", "151.101.", "167.82.", "146.75.",
         "169.40.", "47.84.", "47.251.", "47.252.", "47.253.", "47.254.",
         "156.229.", "166.0.", "185.95.231.",
         "158.101.", "140.245.", "130.61.", "132.145.", "129.151."
     )
-    if any(m in h or m in sni for m in bad_markers):
+    if any(m in h or m in sni or m in cached_ip for m in bad_markers):
         return False
 
     # Разрешаем стандартные HTTPS/CDN порты, а для курируемых RU Black-List источников — любые порты (напр. 29976, 39790, 6750)
@@ -347,7 +348,8 @@ def get_bl_rank(node: ProxyNode) -> int:
     flow = node.params.get("flow", "").lower()
     net = node.params.get("type", "tcp").lower().strip()
     is_p443 = str(node.port) == "443"
-    is_cf = is_cloudflare_ip(node.host)
+    cached_ip = _DNS_CACHE.get(node.host.strip(), node.host)
+    is_cf = is_cloudflare_ip(node.host) or is_cloudflare_ip(cached_ip)
 
     if is_cf:
         return 4
@@ -442,23 +444,58 @@ def classify_nodes(
             wl_pairs.append((node, ping_ms, rank, True))
             seen_wl_keys.add(node.unique_key)
 
-    # 2. Берем подтвержденные по TCP порту узлы ТОЛЬКО как резерв после URL-проверенных
-    if tcp_alive_nodes:
-        for node in tcp_alive_nodes:
-            if is_valid_blacklist_node(node) and node.unique_key not in seen_bl_keys:
-                bl_candidates.append((node, node.tcp_ping or 150.0, False))
-                seen_bl_keys.add(node.unique_key)
+    # Если контрольный тест 2/2 gstatic дал достаточно стабильных серверов, отсеиваем проваливших ре-чек
+    stable_bl_cnt = sum(1 for n, _, _ in bl_candidates if getattr(n, "bl_verified", False))
+    if stable_bl_cnt >= 8:
+        bl_candidates = [it for it in bl_candidates if not getattr(it[0], "bl_recheck_failed", False)]
+    stable_wl_cnt = sum(1 for n, _, _, _ in wl_pairs if getattr(n, "wl_verified", False))
+    if stable_wl_cnt >= 3:
+        wl_pairs = [it for it in wl_pairs if not getattr(it[0], "wl_recheck_failed", False)]
 
-            rank = get_wl_rank(node)
-            if rank < 10 and node.unique_key not in seen_wl_keys:
-                wl_pairs.append((node, node.tcp_ping or 120.0, rank, False))
-                seen_wl_keys.add(node.unique_key)
+    # 2. Аварийный добор TCP-резерва ТОЛЬКО если URL-проверенных уникальных IP набралось слишком мало
+    # (не смешиваем с БС-мусором и не забиваем список 15 заведомо нерабочими пустышками)
+    wl_verified_cnt = len(wl_pairs)
+    bl_verified_ips = {resolve_to_ip(it[0].host).lower() for it in bl_candidates}
+    bl_verified_cnt = len(bl_verified_ips)
+    if tcp_alive_nodes:
+        if bl_verified_cnt < 8:
+            bl_reserve_added = 0
+            for node in tcp_alive_nodes:
+                if not node.is_blacklist_source:
+                    continue
+                rip = resolve_to_ip(node.host).lower()
+                if rip in bl_verified_ips:
+                    continue
+                if is_valid_blacklist_node(node) and node.unique_key not in seen_bl_keys:
+                    bl_candidates.append((node, node.tcp_ping or 150.0, False))
+                    seen_bl_keys.add(node.unique_key)
+                    bl_verified_ips.add(rip)
+                    bl_reserve_added += 1
+                    if bl_verified_cnt + bl_reserve_added >= 10:
+                        break
+
+        if wl_verified_cnt < 3:
+            wl_reserve_added = 0
+            for node in tcp_alive_nodes:
+                rank = get_wl_rank(node)
+                if rank <= 3 and node.unique_key not in seen_wl_keys:
+                    wl_pairs.append((node, node.tcp_ping or 120.0, rank, False))
+                    seen_wl_keys.add(node.unique_key)
+                    wl_reserve_added += 1
+                    if wl_verified_cnt + wl_reserve_added >= 5:
+                        break
 
     # Сортировка White-List:
-    # 1. URL-проверенные (Xray xHTTP + Sing-Box YouTube 204) ВСЕГДА впереди!
-    # 2. Ранг устойчивости (0 = RU-CIDR + RU-SNI -> 1 = RU-CIDR -> 2..4 = RU-SNI)
-    # 3. Задержка
-    wl_pairs.sort(key=lambda x: (not x[3], x[2], x[1] > 1200 if x[3] else True, x[1]))
+    # 1. Двойная стабильная URL-проверка (wl_verified) -> 2. URL-проверенные -> 3. Ранг устойчивости -> 4. Задержка
+    wl_pairs.sort(
+        key=lambda x: (
+            not getattr(x[0], "wl_verified", False),
+            not x[3],
+            x[1] > 2500 if x[3] else True,
+            x[2],
+            x[1],
+        )
+    )
 
     # Ограничение White-List до 20 серверов (максимум 2 записи на физический resolved IP:port)
     wl_limit = 20
@@ -480,19 +517,21 @@ def classify_nodes(
         selected_wl.extend(wl_overflow[:(wl_limit - len(selected_wl))])
 
     # Для Black-List (мобильный ТСПУ + Wi-Fi):
-    # 1. Стабильные (прошедшие 2/2 gstatic <= 2.8с в Xray) всегда строго впереди!
-    # 2. Остальные URL-проверенные перед голым TCP-резервом
-    # 3. Все прямые VLESS Reality и TLS-TCP/xHTTP (ранги 0..2) выше TLS-WS (3) и Cloudflare CDN (4)
-    # 4. Внутри группы — быстрые (<= 1800мс) раньше медленных, затем ранг и минимальный пинг
+    # 1. Стабильные 2/2 gstatic <= 3.5с всегда строго впереди!
+    # 2. Остальные URL-проверенные перед резервом
+    # 3. Сильные тормоза (> 3.5с) уходят ниже нормальных даже среди Reality
+    # 4. Быстрые прямые (ранги 0..2) выше TLS-WS (3) и Cloudflare CDN (4)
     def bl_sort_key(item):
         node, ping_ms, verified = item
         rank = get_bl_rank(node)
         is_stable = getattr(node, "bl_verified", False)
+        is_very_slow = (ping_ms > 3500 or ping_ms <= 0) if verified else True
         is_fragile = rank >= 3  # TLS-WS и Cloudflare CDN
-        is_slow = (ping_ms > 1800 or ping_ms <= 0) if verified else True
+        is_slow = (ping_ms > 2200 or ping_ms <= 0) if verified else True
         return (
             not is_stable,
             not verified,
+            is_very_slow,
             is_fragile,
             rank == 4,
             is_slow,
@@ -518,25 +557,38 @@ def classify_nodes(
             seen_bl_resolved.add(rkey)
             dedup_bl_candidates.append(item)
 
-    # Максимум 1 конфиг на один физический resolved IP в основном топе-20 (чтобы 1 сервер не забивал весь список)
-    # и до 5 быстрых проверенных 2/2 Cloudflare CDN в хвосте; дубли одного IP добираются только если уникальных IP < 20
+    # Отсекаем сильных тормозов (> 4.5с) из ЧС только ПОСЛЕ дедупликации и если быстрых/средних >= 12
+    fast_enough_bl = [it for it in dedup_bl_candidates if it[2] and 0 < it[1] <= 4200.0]
+    if len(fast_enough_bl) >= 12:
+        dedup_bl_candidates = [it for it in dedup_bl_candidates if (not it[2]) or (0 < it[1] <= 4500.0)]
+
+    # Максимум 1 конфиг на один физический IP и до 2 на одну /16 подсеть (чтобы одна серия хостов не забивала топ)
     bl_limit = 20
     cf_limit = 5
     selected_bl = []
     cf_overflow = []
+    subnet_overflow = []
     overflow_bl = []
     ip_counts: Dict[str, int] = {}
+    subnet_counts: Dict[str, int] = {}
     cf_count = 0
     for item in dedup_bl_candidates:
         r_ip = resolve_to_ip(item[0].host).lower()
         is_cf = is_cloudflare_ip(r_ip)
         cnt = ip_counts.get(r_ip, 0)
+        parts = r_ip.split(".")
+        prefix16 = f"{parts[0]}.{parts[1]}" if len(parts) == 4 and all(p.isdigit() for p in parts) else r_ip
         if cnt < 1:
             if is_cf and cf_count >= cf_limit:
                 cf_overflow.append(item)
                 continue
+            if not is_cf and subnet_counts.get(prefix16, 0) >= 2:
+                subnet_overflow.append(item)
+                continue
             selected_bl.append(item)
             ip_counts[r_ip] = 1
+            if not is_cf:
+                subnet_counts[prefix16] = subnet_counts.get(prefix16, 0) + 1
             if is_cf:
                 cf_count += 1
             if len(selected_bl) >= bl_limit:
@@ -545,21 +597,19 @@ def classify_nodes(
             overflow_bl.append(item)
 
     if len(selected_bl) < bl_limit:
-        selected_bl.extend(cf_overflow[:(bl_limit - len(selected_bl))])
+        for item in subnet_overflow:
+            selected_bl.append(item)
+            if len(selected_bl) >= bl_limit:
+                break
     if len(selected_bl) < bl_limit:
+        selected_bl.extend(cf_overflow[:(bl_limit - len(selected_bl))])
+    if len(selected_bl) < 8:
         for item in overflow_bl:
             r_ip = resolve_to_ip(item[0].host).lower()
             if ip_counts.get(r_ip, 0) < 2:
                 selected_bl.append(item)
                 ip_counts[r_ip] = ip_counts.get(r_ip, 0) + 1
-                if len(selected_bl) >= bl_limit:
-                    break
-    if len(selected_bl) < bl_limit:
-        selected_ids = {id(x[0]) for x in selected_bl}
-        for item in overflow_bl:
-            if id(item[0]) not in selected_ids:
-                selected_bl.append(item)
-                if len(selected_bl) >= bl_limit:
+                if len(selected_bl) >= 8:
                     break
 
     country_codes: Dict[str, str] = {}

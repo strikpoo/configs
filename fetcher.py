@@ -13,7 +13,7 @@ import yaml
 from typing import List, Dict, Any
 from pathlib import Path
 
-from config import SOURCES_FILE, FETCHER_TIMEOUT
+from config import SOURCES_FILE, FETCHER_TIMEOUT, OUTPUT_DIR
 from parser import parse_proxy_uri, parse_vless_uri, parse_vmess_uri, decode_base64_content, ProxyNode
 
 logger = logging.getLogger("harvester.fetcher")
@@ -284,6 +284,32 @@ async def fetch_source(session: aiohttp.ClientSession, source: Dict[str, Any]) -
     return nodes
 
 
+def _load_previous_verified_nodes() -> List[ProxyNode]:
+    """Подгружает прошлые URL-проверенные узлы (с меткой ⚡) для удержания стабильных нод между циклами."""
+    nodes: List[ProxyNode] = []
+    targets = (
+        (OUTPUT_DIR / "whitelist.txt", True, False),
+        (OUTPUT_DIR / "blacklist.txt", False, True),
+    )
+    for path, is_wl, is_bl in targets:
+        if not path.exists():
+            continue
+        try:
+            for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "://" not in line:
+                    continue
+                frag = urllib.parse.unquote(line.partition("#")[2])
+                if "⚡" not in frag:
+                    continue
+                node = parse_proxy_uri(line, is_whitelist_source=is_wl, is_blacklist_source=is_bl)
+                if node:
+                    nodes.append(node)
+        except Exception as e:
+            logger.debug(f"Не удалось прочитать кэш {path.name}: {e}")
+    return nodes
+
+
 async def fetch_all_sources() -> List[ProxyNode]:
     """Параллельная загрузка всех активных источников."""
     if not Path(SOURCES_FILE).exists():
@@ -304,6 +330,11 @@ async def fetch_all_sources() -> List[ProxyNode]:
         for res in results:
             if isinstance(res, list):
                 all_nodes.extend(res)
+
+    prev_nodes = _load_previous_verified_nodes()
+    if prev_nodes:
+        logger.info(f"Добавлено прошлых проверенных узлов из output/: {len(prev_nodes)}")
+        all_nodes.extend(prev_nodes)
 
     logger.info(f"Всего собрано узлов до дедупликации: {len(all_nodes)}")
     return all_nodes
