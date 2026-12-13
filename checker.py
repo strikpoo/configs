@@ -583,11 +583,16 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
     from config import MAX_BL_TEST_NODES
     bl_test_nodes = bl_candidates[:MAX_BL_TEST_NODES]
 
-    wl_sb_candidates = [
-        n for n in tcp_alive_nodes
-        if get_wl_rank(n) < 10 and n.params.get("type", "tcp").lower() not in ("xhttp", "splithttp")
-    ]
-    wl_sb_candidates.sort(key=lambda x: (get_wl_rank(x), x.tcp_ping or 999.0))
+    wl_raw_candidates = [n for n in tcp_alive_nodes if get_wl_rank(n) < 10]
+    wl_raw_candidates.sort(key=lambda x: (get_wl_rank(x), x.tcp_ping or 999.0))
+    wl_all_candidates = []
+    wl_hp_seen = {}
+    for n in wl_raw_candidates:
+        hp = (resolve_to_ip(n.host).lower(), int(n.port))
+        if wl_hp_seen.get(hp, 0) < 2:
+            wl_all_candidates.append(n)
+            wl_hp_seen[hp] = wl_hp_seen.get(hp, 0) + 1
+    wl_sb_candidates = [n for n in wl_all_candidates if n.params.get("type", "tcp").lower() not in ("xhttp", "splithttp")]
 
     def _resolved_node_key(n: ProxyNode) -> str:
         rip = resolve_to_ip(n.host).lower()
@@ -624,15 +629,10 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
             seen_sb.add(n.unique_key)
             sb_combined.append(n)
 
-    # 3. White-List кандидаты для Xray-core (>= 25.x): все xHTTP + топовые non-xHTTP
-    xhttp_candidates = [
-        n for n in tcp_alive_nodes
-        if n.params.get("type", "").lower() in ("xhttp", "splithttp") and get_wl_rank(n) < 10
-    ]
-    xhttp_candidates.sort(key=lambda x: (get_wl_rank(x), x.tcp_ping or 999.0))
-    xhttp_nodes = xhttp_candidates[:90]
+    # 3. White-List кандидаты для отдельного Xray-прогона по gstatic (чтобы RU-каскады не резались из-за YouTube)
+    wl_xray_nodes = wl_all_candidates[:280]
 
-    logger.info(f"На глубокий URL-тест отправлено: Sing-Box (BL+WL): {len(sb_combined)} шт, Xray (WL + BL-добор): до {len(xhttp_nodes) + 525} шт")
+    logger.info(f"На глубокий URL-тест отправлено: Sing-Box (BL+WL): {len(sb_combined)} шт, Xray (BL): до 525 шт, Xray (WL gstatic): {len(wl_xray_nodes)} шт")
 
     results: List[Tuple[ProxyNode, float]] = []
     seen_res = set()
@@ -650,7 +650,6 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
 
     # Подготовка очереди Xray для ЧС: берем топовые по рангу (включая непробитые Sing-Box'ом Reality узлы),
     # без дублей IP (1 на IP в первом проходе, до 2 на IP только если уникальных IP мало)
-    wl_extra_for_xray = [n for n in wl_sb_candidates if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved][:160]
     bl_pool = [n for n in bl_test_nodes if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved]
     bl_pool.sort(key=lambda x: (get_bl_rank(x), not x.is_blacklist_source, x.tcp_ping or 999.0))
 
@@ -692,15 +691,29 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
                 if len(bl_direct_for_xray) >= xray_bl_limit:
                     break
 
-    xray_queue = []
-    seen_xr = set()
-    for n in xhttp_nodes + bl_direct_for_xray + wl_extra_for_xray:
-        if n.unique_key not in seen_xr:
-            seen_xr.add(n.unique_key)
-            xray_queue.append(n)
+    xray_queue = list(bl_direct_for_xray)
     if xray_queue:
         xray_alive = await asyncio.to_thread(run_xray_urltest, xray_queue, len(xray_queue))
         for n, d in xray_alive:
+            rk = _resolved_node_key(n)
+            if n.unique_key not in seen_res and rk not in seen_res_resolved:
+                seen_res.add(n.unique_key)
+                seen_res_resolved.add(rk)
+                results.append((n, d))
+
+    # Отдельный прогон всех White-List кандидатов (включая xHTTP) по gstatic.com/generate_204 (4.5с)
+    wl_xray_pending = [n for n in wl_xray_nodes if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved]
+    if wl_xray_pending and _resolve_xray_bin():
+        wl_alive = await asyncio.to_thread(
+            run_xray_urltest,
+            wl_xray_pending,
+            len(wl_xray_pending),
+            "https://www.gstatic.com/generate_204",
+            4.5,
+            1,
+            "БС",
+        )
+        for n, d in wl_alive:
             rk = _resolved_node_key(n)
             if n.unique_key not in seen_res and rk not in seen_res_resolved:
                 seen_res.add(n.unique_key)

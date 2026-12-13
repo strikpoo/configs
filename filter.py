@@ -69,7 +69,8 @@ def _ensure_tspu_lists() -> None:
 def is_tspu_cidr(host: str) -> bool:
     """Точная проверка IP-адреса на вхождение в официальный список ТСПУ-подсетей (cidrwhitelist.txt), исключая зарубежные пулы (Contabo FR / AEZA FI)."""
     _ensure_tspu_lists()
-    h = (host or "").strip()
+    raw_h = (host or "").strip()
+    h = _DNS_CACHE.get(raw_h, raw_h).strip()
     if h.startswith(("194.163.", "185.102.", "185.103.")):
         return False
     try:
@@ -117,7 +118,8 @@ def deduplicate_nodes(nodes: List[ProxyNode]) -> List[ProxyNode]:
 
 def is_russian_cidr(node: ProxyNode) -> bool:
     """Проверка, относится ли сервер к ТСПУ-подсетям или российским облакам (VK, Yandex, Timeweb, Beget, RTK)."""
-    h = node.host.strip()
+    raw_h = node.host.strip()
+    h = _DNS_CACHE.get(raw_h, raw_h).strip()
     if is_tspu_cidr(h):
         return True
 
@@ -131,10 +133,6 @@ def is_russian_cidr(node: ProxyNode) -> bool:
         "45.67.", "186.246."
     )
     if any(h.startswith(p) for p in ru_prefixes):
-        return True
-
-    name_upper = (node.name or "").upper()
-    if "[*CIDR]" in name_upper or "[CIDR]" in name_upper:
         return True
 
     return False
@@ -216,30 +214,27 @@ def get_wl_rank(node: ProxyNode) -> int:
     if "cloudflare.com" in check_domain or "rkn" in check_domain:
         return 99
 
-    in_tspu_ip = is_tspu_cidr(node.host)
+    resolved_h = _DNS_CACHE.get(node.host.strip(), node.host).strip()
+    in_tspu_ip = is_tspu_cidr(resolved_h)
     in_tspu_sni = is_official_ru_sni(check_domain)
     in_ru_net = is_russian_cidr(node)
     in_ru_dom = is_ru_domain_sni(check_domain)
-
-    if not (in_tspu_ip or in_tspu_sni or in_ru_net or in_ru_dom):
-        return 99
+    in_wl_pfx = is_confirmed_wl_prefix(resolved_h)
 
     if in_tspu_ip and in_tspu_sni:
         return 0
-    if in_tspu_ip and in_ru_dom:
+    if in_tspu_ip and in_wl_pfx and in_ru_dom:
         return 1
-    if in_tspu_sni:
+    if in_tspu_ip and in_ru_dom:
         return 2
-    if in_tspu_ip and is_confirmed_wl_prefix(node.host):
+    if in_ru_net and in_tspu_sni:
         return 3
-    if in_tspu_ip:
+    if in_tspu_ip and in_wl_pfx:
         return 4
     if in_ru_net and in_ru_dom:
         return 5
-    if in_ru_dom:
+    if in_tspu_sni:
         return 6
-    if in_ru_net:
-        return 7
 
     return 99
 
@@ -474,16 +469,33 @@ def classify_nodes(
                     if bl_verified_cnt + bl_reserve_added >= 10:
                         break
 
-        if wl_verified_cnt < 3:
+        # Резерв БС: если уникальных стабильных URL-проверенных < 14, добираем только элитный ранг 0
+        # (официальный TSPU IP + официальный SNI Минцифры: VK Cloud / Yandex Cloud / RTK), по 1 на уникальный IP:port
+        wl_unique_hp = {(resolve_to_ip(it[0].host).lower(), int(it[0].port)) for it in wl_pairs}
+        wl_unique_cnt = len(wl_unique_hp)
+        if wl_unique_cnt < 14:
             wl_reserve_added = 0
             for node in tcp_alive_nodes:
                 rank = get_wl_rank(node)
-                if rank <= 3 and node.unique_key not in seen_wl_keys:
+                hp = (resolve_to_ip(node.host).lower(), int(node.port))
+                if rank == 0 and hp not in wl_unique_hp and node.unique_key not in seen_wl_keys:
                     wl_pairs.append((node, node.tcp_ping or 120.0, rank, False))
                     seen_wl_keys.add(node.unique_key)
+                    wl_unique_hp.add(hp)
                     wl_reserve_added += 1
-                    if wl_verified_cnt + wl_reserve_added >= 5:
+                    if wl_unique_cnt + wl_reserve_added >= 18:
                         break
+            if wl_unique_cnt + wl_reserve_added < 10:
+                for node in tcp_alive_nodes:
+                    rank = get_wl_rank(node)
+                    hp = (resolve_to_ip(node.host).lower(), int(node.port))
+                    if rank <= 2 and hp not in wl_unique_hp and node.unique_key not in seen_wl_keys:
+                        wl_pairs.append((node, node.tcp_ping or 120.0, rank, False))
+                        seen_wl_keys.add(node.unique_key)
+                        wl_unique_hp.add(hp)
+                        wl_reserve_added += 1
+                        if wl_unique_cnt + wl_reserve_added >= 12:
+                            break
 
     # Сортировка White-List:
     # 1. Двойная стабильная URL-проверка (wl_verified) -> 2. URL-проверенные -> 3. Ранг устойчивости -> 4. Задержка
@@ -497,7 +509,7 @@ def classify_nodes(
         )
     )
 
-    # Ограничение White-List до 20 серверов (максимум 2 записи на физический resolved IP:port)
+    # Ограничение White-List до 20 серверов (сначала строго по 1 на IP:port, затем максимум 2)
     wl_limit = 20
     selected_wl = []
     wl_overflow = []
@@ -506,15 +518,22 @@ def classify_nodes(
         resolved_host = resolve_to_ip(item[0].host).lower()
         hp = (resolved_host, int(item[0].port))
         cnt = wl_hp_counts.get(hp, 0)
-        if cnt < 2:
+        if cnt < 1:
             selected_wl.append(item)
-            wl_hp_counts[hp] = cnt + 1
+            wl_hp_counts[hp] = 1
             if len(selected_wl) >= wl_limit:
                 break
         else:
             wl_overflow.append(item)
     if len(selected_wl) < wl_limit:
-        selected_wl.extend(wl_overflow[:(wl_limit - len(selected_wl))])
+        for item in wl_overflow:
+            resolved_host = resolve_to_ip(item[0].host).lower()
+            hp = (resolved_host, int(item[0].port))
+            if wl_hp_counts.get(hp, 0) < 2:
+                selected_wl.append(item)
+                wl_hp_counts[hp] = wl_hp_counts.get(hp, 0) + 1
+                if len(selected_wl) >= wl_limit:
+                    break
 
     # Для Black-List (мобильный ТСПУ + Wi-Fi):
     # 1. Стабильные 2/2 gstatic <= 3.5с всегда строго впереди!
