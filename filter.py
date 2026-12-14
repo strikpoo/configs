@@ -22,6 +22,37 @@ _FALLBACK_TSPU_CIDRS = (
     "185.229.0.0/18",
     "185.86.144.0/22",
 )
+_CONFIRMED_RU_CLOUD_CIDRS = (
+    "37.139.40.0/22",    # VK Cloud (AS47764)
+    "146.185.242.0/23",  # VK Cloud (AS47764)
+    "89.208.196.0/23",   # VK Cloud (AS47764)
+    "185.86.144.0/22",   # VK Cloud / TSPU
+    "185.229.0.0/18",    # VK / TSPU
+    "87.242.84.0/22",    # Cloud.ru (AS208677)
+    "87.242.88.0/21",    # Cloud.ru (AS208677)
+    "188.72.110.0/23",   # Yandex.Cloud (AS215013)
+    "188.72.112.0/23",   # Yandex.Cloud (AS215013)
+    "92.53.105.0/24",    # Timeweb Cloud (AS9123)
+    "212.193.164.0/24",  # REG.RU (AS197695)
+    "78.17.98.0/24",     # Citytelecom (AS33842)
+    "155.212.184.0/21",  # Beget (AS198610)
+    "85.198.96.0/21",    # Beget (AS198610)
+)
+_RU_CLOUD_CIDRS_BY_FIRST: Dict[int, List[ipaddress.IPv4Network]] = {}
+for _cidr in _CONFIRMED_RU_CLOUD_CIDRS:
+    _net = ipaddress.ip_network(_cidr, strict=False)
+    _RU_CLOUD_CIDRS_BY_FIRST.setdefault(int(_net.network_address) >> 24, []).append(_net)
+
+
+def _ip_in_cidrs(ip_str: str, buckets: Dict[int, List[ipaddress.IPv4Network]]) -> bool:
+    """Проверяет вхождение IPv4-строки в индексированную по первому октету карту подсетей."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        if ip.version != 4:
+            return False
+        return any(ip in net for net in buckets.get(int(ip) >> 24, ()))
+    except Exception:
+        return False
 
 
 def _ensure_tspu_lists() -> None:
@@ -67,20 +98,13 @@ def _ensure_tspu_lists() -> None:
 
 
 def is_tspu_cidr(host: str) -> bool:
-    """Точная проверка IP-адреса на вхождение в официальный список ТСПУ-подсетей (cidrwhitelist.txt), исключая зарубежные пулы (Contabo FR / AEZA FI)."""
+    """Точная проверка IP-адреса на вхождение в официальный список ТСПУ-подсетей (cidrwhitelist.txt), исключая зарубежные пулы (Contabo FR / AEZA FI / Cloudflare CW)."""
     _ensure_tspu_lists()
     raw_h = (host or "").strip()
     h = _DNS_CACHE.get(raw_h, raw_h).strip()
-    if h.startswith(("194.163.", "185.102.", "185.103.")):
+    if h.startswith(("194.163.", "185.102.", "185.103.", "88.216.", "185.252.148.")) or is_cloudflare_ip(h):
         return False
-    try:
-        ip = ipaddress.ip_address(h)
-        if ip.version != 4:
-            return False
-        first_octet = int(ip) >> 24
-        return any(ip in net for net in _TSPU_CIDRS_BY_FIRST.get(first_octet, ()))
-    except Exception:
-        return False
+    return _ip_in_cidrs(h, _TSPU_CIDRS_BY_FIRST)
 
 
 def is_ru_white_sni(sni: str) -> bool:
@@ -117,10 +141,10 @@ def deduplicate_nodes(nodes: List[ProxyNode]) -> List[ProxyNode]:
 
 
 def is_russian_cidr(node: ProxyNode) -> bool:
-    """Проверка, относится ли сервер к ТСПУ-подсетям или российским облакам (VK, Yandex, Timeweb, Beget, RTK)."""
+    """Проверка, относится ли сервер к ТСПУ-подсетям или российским облакам (VK, Yandex, Cloud.ru, Timeweb, Beget, Selectel, RTK)."""
     raw_h = node.host.strip()
     h = _DNS_CACHE.get(raw_h, raw_h).strip()
-    if is_tspu_cidr(h):
+    if is_tspu_cidr(h) or _ip_in_cidrs(h, _RU_CLOUD_CIDRS_BY_FIRST):
         return True
 
     ru_prefixes = (
@@ -130,7 +154,7 @@ def is_russian_cidr(node: ProxyNode) -> bool:
         "72.56.", "91.185.", "46.243.", "188.127.", "188.225.", "94.241.", "90.156.",
         "176.108.", "78.37.", "195.208.", "213.171.", "109.120.", "212.233.", "185.248.",
         "141.133.", "185.229.", "185.86.", "178.248.", "88.218.", "88.210.", "84.54.",
-        "45.67.", "186.246."
+        "45.67.", "186.246.", "37.9."
     )
     if any(h.startswith(p) for p in ru_prefixes):
         return True
@@ -173,8 +197,10 @@ def is_ru_domain_sni(sni_or_host: str) -> bool:
 
 
 def is_confirmed_wl_prefix(host: str) -> bool:
-    """Подсети из cidrwhitelist.txt, реально пробивающие региональные белые списки (VK, Citytelecom, HLL, Yandex Cloud)."""
+    """Подсети и облака, реально пробивающие региональные белые списки (VK Cloud, Yandex Cloud, Cloud.ru, Citytelecom, Selectel, Timeweb, Beget, REG.RU)."""
     h = (host or "").strip()
+    if _ip_in_cidrs(h, _RU_CLOUD_CIDRS_BY_FIRST):
+        return True
     return h.startswith((
         "185.86.", "185.229.", "178.248.",
         "95.163.", "84.23.", "51.250.", "158.160.", "84.201.",
@@ -185,14 +211,13 @@ def is_confirmed_wl_prefix(host: str) -> bool:
 def get_wl_rank(node: ProxyNode) -> int:
     """
     Приоритет узлов для обхода региональных белых списков ТСПУ:
-    Ранг 0: IP в официальном ТСПУ cidrwhitelist + официальный SNI Минцифры (максимальный шанс пробития!)
-    Ранг 1: IP в официальном ТСПУ cidrwhitelist + российский доменный SNI (.ru / .su / .рф)
-    Ранг 2: Официальный SNI Минцифры на любом живом сервере (yandex.ru, vk.com, vk.me, gosuslugi.ru, max.ru, mail.ru)
-    Ранг 3: Проверенные белые подсети в ТСПУ cidrwhitelist (VK Cloud / Citytelecom / HLL / Yandex Cloud)
-    Ранг 4: Прочие российские IP в официальном ТСПУ cidrwhitelist
-    Ранг 5: Прочие RU-префиксы + российский доменный SNI (.ru / .su / .рф)
-    Ранг 6: Российский доменный SNI (.ru / .su / .рф) на прочих серверах
-    Ранг 7: Прочие RU-префиксы
+    Ранг 0: IP в официальном ТСПУ cidrwhitelist + официальный SNI Минцифры
+    Ранг 1: Проверенный RU Cloud / WL IP + официальный SNI Минцифры
+    Ранг 2: ТСПУ или подтвержденный RU Cloud IP + российский домен (.ru / .su / .рф)
+    Ранг 3: Прочие RU IP + официальный SNI Минцифры
+    Ранг 4: Прочие RU IP + российский домен (.ru / .su / .рф)
+    Ранг 5: Официальный SNI Минцифры на прочих серверах
+    Ранг 6: Подтвержденные белые RU Cloud / ТСПУ подсети с собственным SNI (VK / Yandex Cloud / Cloud.ru / Timeweb / Beget / REG.RU / Citytelecom)
     """
     if node.protocol not in ("vless", "vmess"):
         return 99
@@ -211,7 +236,7 @@ def get_wl_rank(node: ProxyNode) -> int:
                 return 99
 
     check_domain = (node.sni or node.params.get("host", "")).lower().strip()
-    if "cloudflare.com" in check_domain or "rkn" in check_domain:
+    if "cloudflare.com" in check_domain or "rkn" in check_domain or "dulacloud" in check_domain:
         return 99
 
     resolved_h = _DNS_CACHE.get(node.host.strip(), node.host).strip()
@@ -223,17 +248,19 @@ def get_wl_rank(node: ProxyNode) -> int:
 
     if in_tspu_ip and in_tspu_sni:
         return 0
-    if in_tspu_ip and in_wl_pfx and in_ru_dom:
+    if in_ru_net and in_wl_pfx and in_tspu_sni:
         return 1
-    if in_tspu_ip and in_ru_dom:
+    if (in_tspu_ip or in_wl_pfx) and in_ru_dom:
         return 2
     if in_ru_net and in_tspu_sni:
         return 3
-    if in_tspu_ip and in_wl_pfx:
-        return 4
     if in_ru_net and in_ru_dom:
-        return 5
+        return 4
     if in_tspu_sni:
+        return 5
+    if (in_tspu_ip and in_wl_pfx) or _ip_in_cidrs(resolved_h, _RU_CLOUD_CIDRS_BY_FIRST) or resolved_h.startswith((
+        "185.86.", "188.72.", "51.250.", "158.160.", "84.201.", "89.169.", "178.154.", "130.193.", "62.84.", "37.9."
+    )):
         return 6
 
     return 99
@@ -454,6 +481,13 @@ def classify_nodes(
             stable_bl_uniq.add(r_ip)
     if len(stable_bl_uniq) >= 10:
         bl_candidates = [it for it in bl_candidates if not getattr(it[0], "bl_recheck_failed", False)]
+
+    country_codes: Dict[str, str] = {}
+    if resolve_geo:
+        pre_geo_targets = [(it[0], True) for it in wl_pairs] + [(it[0], True) for it in bl_candidates[:26]]
+        if pre_geo_targets:
+            country_codes = resolve_nodes_countries(pre_geo_targets)
+
     stable_wl_hp = {
         (resolve_to_ip(n.host).lower(), int(n.port))
         for n, _, _, _ in wl_pairs
@@ -461,6 +495,20 @@ def classify_nodes(
     }
     if len(stable_wl_hp) >= 8:
         wl_pairs = [it for it in wl_pairs if not getattr(it[0], "wl_recheck_failed", False)]
+
+    if resolve_geo and wl_pairs:
+        alive_exit_wl = [
+            it for it in wl_pairs
+            if not (getattr(it[0], "wl_recheck_failed", False) and not getattr(it[0], "exit_verified", False))
+        ]
+        if alive_exit_wl:
+            wl_pairs = alive_exit_wl
+        foreign_exit_wl = [
+            it for it in wl_pairs
+            if not (getattr(it[0], "exit_verified", False) and getattr(it[0], "exit_country", "") == "RU")
+        ]
+        if sum(1 for it in foreign_exit_wl if getattr(it[0], "exit_verified", False)) >= 5:
+            wl_pairs = foreign_exit_wl
 
     # 2. Аварийный добор TCP-резерва ТОЛЬКО если URL-проверенных уникальных IP набралось слишком мало
     # (не смешиваем с БС-мусором и не забиваем список 15 заведомо нерабочими пустышками)
@@ -519,41 +567,77 @@ def classify_nodes(
                             break
 
     # Сортировка White-List:
-    # 1. Двойная стабильная URL-проверка (wl_verified) -> 2. URL-проверенные -> 3. Ранг устойчивости -> 4. Задержка
+    # 1. URL-проверенные строго выше TCP-резерва ->
+    # 2. Зарубежный подтверждённый Exit IP строго выше подтверждённого RU-выхода ->
+    # 3. Подтверждённый Exit IP выше таймаута GeoIP ->
+    # 4. Стабильные 2/2 (wl_verified) выше 1/2 ->
+    # 5. Быстрые (<= 3.5с) выше тормозов (5-7с) ->
+    # 6. Официальные/.ru SNI (0..5) выше собственных доменов RU Cloud (6) -> 7. Ранг и задержка
     wl_pairs.sort(
         key=lambda x: (
-            not getattr(x[0], "wl_verified", False),
             not x[3],
-            x[1] > 2500 if x[3] else True,
+            resolve_geo and getattr(x[0], "exit_verified", False) and getattr(x[0], "exit_country", "") == "RU",
+            resolve_geo and not getattr(x[0], "exit_verified", False),
+            not getattr(x[0], "wl_verified", False),
+            x[1] > 3500 if x[3] else True,
+            x[2] >= 6,
             x[2],
             x[1],
         )
     )
 
-    # Ограничение White-List до 20 серверов (сначала строго по 1 на IP:port, затем максимум 2)
+    # Ограничение White-List до 20 серверов:
+    # Проход 1: по 1 URL-проверенному конфигу на физический IP:port;
+    # Проход 2: разные URL-проверенные SNI-тенант сервисы на общих облачных шлюзах (напр. 188.72.112.1:443), до 3 на IP:port;
+    # Проход 3: аварийный повтор URL-проверенных при нехватке (< 8);
+    # Проход 4: непроверенный TCP-резерв (только строго внизу списка после всех живых ⚡)
     wl_limit = 20
     selected_wl = []
     wl_overflow = []
     wl_hp_counts: Dict[Tuple[str, int], int] = {}
-    for item in wl_pairs:
-        resolved_host = resolve_to_ip(item[0].host).lower()
-        hp = (resolved_host, int(item[0].port))
-        cnt = wl_hp_counts.get(hp, 0)
-        if cnt < 1:
+    wl_hpsni_counts: Dict[Tuple[str, int, str], int] = {}
+    wl_verified_items = [it for it in wl_pairs if it[3]]
+    wl_reserve_items = [it for it in wl_pairs if not it[3]]
+
+    def _node_hp_sni(node: ProxyNode) -> Tuple[Tuple[str, int], Tuple[str, int, str]]:
+        r_host = resolve_to_ip(node.host).lower()
+        sni_key = (node.sni or node.params.get("host") or "").strip().lower()
+        return (r_host, int(node.port)), (r_host, int(node.port), sni_key)
+
+    for item in wl_verified_items:
+        hp, hp_sni = _node_hp_sni(item[0])
+        if wl_hp_counts.get(hp, 0) < 1:
             selected_wl.append(item)
             wl_hp_counts[hp] = 1
+            wl_hpsni_counts[hp_sni] = 1
             if len(selected_wl) >= wl_limit:
                 break
         else:
             wl_overflow.append(item)
-    if len(selected_wl) < 12:
+    if len(selected_wl) < 18:
         for item in wl_overflow:
-            resolved_host = resolve_to_ip(item[0].host).lower()
-            hp = (resolved_host, int(item[0].port))
-            if wl_hp_counts.get(hp, 0) < 2:
+            hp, hp_sni = _node_hp_sni(item[0])
+            if wl_hpsni_counts.get(hp_sni, 0) < 1 and wl_hp_counts.get(hp, 0) < 3:
                 selected_wl.append(item)
                 wl_hp_counts[hp] = wl_hp_counts.get(hp, 0) + 1
-                if len(selected_wl) >= 12:
+                wl_hpsni_counts[hp_sni] = 1
+                if len(selected_wl) >= 18:
+                    break
+    if len(selected_wl) < 8:
+        for item in wl_overflow:
+            hp, _ = _node_hp_sni(item[0])
+            if wl_hp_counts.get(hp, 0) < 2 and item not in selected_wl:
+                selected_wl.append(item)
+                wl_hp_counts[hp] = wl_hp_counts.get(hp, 0) + 1
+                if len(selected_wl) >= 8:
+                    break
+    if len(selected_wl) < wl_limit:
+        for item in wl_reserve_items:
+            hp, _ = _node_hp_sni(item[0])
+            if wl_hp_counts.get(hp, 0) < 1:
+                selected_wl.append(item)
+                wl_hp_counts[hp] = 1
+                if len(selected_wl) >= wl_limit:
                     break
 
     # Для Black-List (мобильный ТСПУ + Wi-Fi):
@@ -684,10 +768,14 @@ def classify_nodes(
                 if len(selected_bl) >= 8:
                     break
 
-    country_codes: Dict[str, str] = {}
     if resolve_geo:
-        geo_targets = [(item[0], item[3]) for item in selected_wl] + [(item[0], item[2]) for item in selected_bl]
-        country_codes = resolve_nodes_countries(geo_targets)
+        extra_geo_targets = [
+            (item[0], False)
+            for item in ([(it[0], it[3]) for it in selected_wl] + [(it[0], it[2]) for it in selected_bl])
+            if item[0].unique_key not in country_codes
+        ]
+        if extra_geo_targets:
+            country_codes.update(resolve_nodes_countries(extra_geo_targets))
 
     whitelist_uris: List[str] = []
     wl_codes: List[str] = []

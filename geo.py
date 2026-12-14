@@ -412,7 +412,7 @@ def _probe_xray_chunk(xray_bin: Path, chunk: List[Tuple[object, dict]], max_work
         for url in _EXIT_IP_URLS:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
-                with opener.open(req, timeout=3.8) as resp:
+                with opener.open(req, timeout=4.5) as resp:
                     if resp.status == 200:
                         raw_ip = resp.read(80).decode("utf-8", errors="ignore").strip()
                         valid_ip = _is_public_ip(raw_ip)
@@ -514,17 +514,22 @@ def resolve_nodes_countries(selected_nodes: List[Tuple[object, bool]]) -> Dict[s
         if key in exit_ip_map:
             code = geo_map.get(exit_ip_map[key], "")
             if code:
+                node.exit_verified = True
+                node.exit_country = code
                 resolved_codes[key] = code
                 continue
 
+        node.exit_verified = False
         entry_ip = entry_ip_map.get(key, "")
         if is_cloudflare_ip(entry_ip):
+            node.exit_country = "CF"
             resolved_codes[key] = "CF"
             continue
 
         code = geo_map.get(entry_ip, "")
         if not code and is_russian_cidr(node):
             code = "RU"
+        node.exit_country = code
         resolved_codes[key] = code
 
     return resolved_codes

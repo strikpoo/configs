@@ -586,12 +586,13 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
     wl_raw_candidates = [n for n in tcp_alive_nodes if get_wl_rank(n) < 10]
     wl_raw_candidates.sort(key=lambda x: (get_wl_rank(x), x.tcp_ping or 999.0))
     wl_all_candidates = []
-    wl_hp_seen = {}
+    wl_hp_sni_seen = {}
     for n in wl_raw_candidates:
-        hp = (resolve_to_ip(n.host).lower(), int(n.port))
-        if wl_hp_seen.get(hp, 0) < 2:
+        sni_key = (n.sni or n.params.get("host") or "").strip().lower()
+        hp_sni = (resolve_to_ip(n.host).lower(), int(n.port), sni_key)
+        if wl_hp_sni_seen.get(hp_sni, 0) < 2:
             wl_all_candidates.append(n)
-            wl_hp_seen[hp] = wl_hp_seen.get(hp, 0) + 1
+            wl_hp_sni_seen[hp_sni] = wl_hp_sni_seen.get(hp_sni, 0) + 1
     wl_sb_candidates = [n for n in wl_all_candidates if n.params.get("type", "tcp").lower() not in ("xhttp", "splithttp")]
 
     def _resolved_node_key(n: ProxyNode) -> str:
@@ -602,7 +603,8 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
         elif net == "splithttp":
             net = "xhttp"
         auth = n.uuid.strip().lower() or n.params.get("pbk", "").strip()
-        return f"{n.protocol}@{rip}:{n.port}@{auth}@{net}"
+        sni_part = (n.sni or n.params.get("host") or "").strip().lower() if net != "tcp" else ""
+        return f"{n.protocol}@{rip}:{n.port}@{auth}@{net}@{sni_part}"
 
     # Объединяем без дубликатов IP и массовых ProxyIP-клонов одного TLS-домена для Sing-Box
     bl_sb_nodes = []
@@ -631,13 +633,13 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
     sb_combined = []
     seen_sb = set()
     seen_sb_bl = {n.unique_key for n in bl_sb_nodes}
-    for n in bl_sb_nodes + wl_sb_candidates[:280]:
+    for n in bl_sb_nodes + wl_sb_candidates[:360]:
         if n.unique_key not in seen_sb:
             seen_sb.add(n.unique_key)
             sb_combined.append(n)
 
     # 3. White-List кандидаты для отдельного Xray-прогона по gstatic (чтобы RU-каскады не резались из-за YouTube)
-    wl_xray_nodes = wl_all_candidates[:280]
+    wl_xray_nodes = wl_all_candidates[:420]
 
     logger.info(f"На глубокий URL-тест отправлено: Sing-Box (BL+WL): {len(sb_combined)} шт, Xray (BL): до 525 шт, Xray (WL gstatic): {len(wl_xray_nodes)} шт")
 
