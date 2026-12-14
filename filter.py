@@ -454,8 +454,12 @@ def classify_nodes(
             stable_bl_uniq.add(r_ip)
     if len(stable_bl_uniq) >= 10:
         bl_candidates = [it for it in bl_candidates if not getattr(it[0], "bl_recheck_failed", False)]
-    stable_wl_cnt = sum(1 for n, _, _, _ in wl_pairs if getattr(n, "wl_verified", False))
-    if stable_wl_cnt >= 3:
+    stable_wl_hp = {
+        (resolve_to_ip(n.host).lower(), int(n.port))
+        for n, _, _, _ in wl_pairs
+        if getattr(n, "wl_verified", False)
+    }
+    if len(stable_wl_hp) >= 8:
         wl_pairs = [it for it in wl_pairs if not getattr(it[0], "wl_recheck_failed", False)]
 
     # 2. Аварийный добор TCP-резерва ТОЛЬКО если URL-проверенных уникальных IP набралось слишком мало
@@ -542,14 +546,14 @@ def classify_nodes(
                 break
         else:
             wl_overflow.append(item)
-    if len(selected_wl) < wl_limit:
+    if len(selected_wl) < 12:
         for item in wl_overflow:
             resolved_host = resolve_to_ip(item[0].host).lower()
             hp = (resolved_host, int(item[0].port))
             if wl_hp_counts.get(hp, 0) < 2:
                 selected_wl.append(item)
                 wl_hp_counts[hp] = wl_hp_counts.get(hp, 0) + 1
-                if len(selected_wl) >= wl_limit:
+                if len(selected_wl) >= 12:
                     break
 
     # Для Black-List (мобильный ТСПУ + Wi-Fi):

@@ -712,7 +712,7 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
                 seen_res_resolved.add(rk)
                 results.append((n, d))
 
-    # Отдельный прогон всех White-List кандидатов (включая xHTTP) по gstatic.com/generate_204 (4.5с)
+    # Отдельный прогон всех White-List кандидатов (включая xHTTP) по gstatic.com/generate_204 (6.0с)
     wl_xray_pending = [n for n in wl_xray_nodes if n.unique_key not in seen_res and _resolved_node_key(n) not in seen_res_resolved]
     if wl_xray_pending and _resolve_xray_bin():
         wl_alive = await asyncio.to_thread(
@@ -720,7 +720,7 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
             wl_xray_pending,
             len(wl_xray_pending),
             "https://www.gstatic.com/generate_204",
-            4.5,
+            6.0,
             1,
             "БС",
         )
@@ -756,15 +756,15 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
                 updated_results.append((n, d))
         results = updated_results
 
-    # Контрольный двойной тест БС (отсекает случайные одиночные срабатывания)
-    wl_survivors = [n for n, d in results if get_wl_rank(n) < 10 and d <= 6000.0]
+    # Контрольный двойной тест БС (ставит 2/2 <= 4.5с первыми в списке, не отбрасывая пограничные при нехватке)
+    wl_survivors = [n for n, d in results if get_wl_rank(n) < 10 and d <= 7500.0]
     if wl_survivors and _resolve_xray_bin():
         stable_wl = await asyncio.to_thread(
             run_xray_urltest,
             wl_survivors,
             len(wl_survivors),
             "https://www.gstatic.com/generate_204",
-            4.0,
+            4.5,
             2,
             "БС",
         )
