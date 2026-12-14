@@ -604,10 +604,11 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
         auth = n.uuid.strip().lower() or n.params.get("pbk", "").strip()
         return f"{n.protocol}@{rip}:{n.port}@{auth}@{net}"
 
-    # Объединяем без дубликатов IP для единого прогона Sing-Box (xHTTP отправляем напрямую в Xray)
+    # Объединяем без дубликатов IP и массовых ProxyIP-клонов одного TLS-домена для Sing-Box
     bl_sb_nodes = []
     seen_sb_ips = set()
     seen_sb_bl_rkeys = set()
+    sb_tls_dom_cnt = {}
     for n in bl_test_nodes:
         if n.params.get("type", "tcp").lower() in ("xhttp", "splithttp"):
             continue
@@ -615,6 +616,12 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
         rip = resolve_to_ip(n.host).lower()
         if rk in seen_sb_bl_rkeys or rip in seen_sb_ips:
             continue
+        if n.params.get("security", "").lower().strip() == "tls":
+            tdom = (n.sni or n.params.get("host") or n.host).lower().strip()
+            if tdom and sb_tls_dom_cnt.get(tdom, 0) >= 2:
+                continue
+            if tdom:
+                sb_tls_dom_cnt[tdom] = sb_tls_dom_cnt.get(tdom, 0) + 1
         seen_sb_bl_rkeys.add(rk)
         seen_sb_ips.add(rip)
         bl_sb_nodes.append(n)
@@ -656,7 +663,7 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
     bl_direct_for_xray = []
     bl_xr_overflow = []
     bl_cf_added = 0
-    bl_cf_sni_cnt = {}
+    bl_tls_dom_cnt = {}
     bl_ip_cnt = {}
     seen_bl_rkey = set()
     xray_bl_limit = 525
@@ -667,11 +674,15 @@ async def check_nodes_pool(nodes: List[ProxyNode]) -> Tuple[List[Tuple[ProxyNode
         seen_bl_rkey.add(rk)
         rip = resolve_to_ip(n.host).lower()
         is_cf = is_cloudflare_ip(rip)
-        if is_cf:
-            cf_sni = (n.sni or n.params.get("host") or n.host).lower().strip()
-            if bl_cf_added >= 40 or bl_cf_sni_cnt.get(cf_sni, 0) >= 2:
+        sec = n.params.get("security", "").lower().strip()
+        if is_cf and bl_cf_added >= 40:
+            continue
+        if sec == "tls":
+            tdom = (n.sni or n.params.get("host") or n.host).lower().strip()
+            if tdom and bl_tls_dom_cnt.get(tdom, 0) >= 2:
                 continue
-            bl_cf_sni_cnt[cf_sni] = bl_cf_sni_cnt.get(cf_sni, 0) + 1
+            if tdom:
+                bl_tls_dom_cnt[tdom] = bl_tls_dom_cnt.get(tdom, 0) + 1
         c = bl_ip_cnt.get(rip, 0)
         if c < 1:
             bl_direct_for_xray.append(n)

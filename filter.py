@@ -439,9 +439,20 @@ def classify_nodes(
             wl_pairs.append((node, ping_ms, rank, True))
             seen_wl_keys.add(node.unique_key)
 
-    # Если контрольный тест 2/2 gstatic дал достаточно стабильных серверов, отсеиваем проваливших ре-чек
-    stable_bl_cnt = sum(1 for n, _, _ in bl_candidates if getattr(n, "bl_verified", False))
-    if stable_bl_cnt >= 8:
+    # Если контрольный тест 2/2 gstatic дал достаточно уникальных НЕ-CF стабильных серверов, отсеиваем проваливших ре-чек
+    stable_bl_uniq = set()
+    for n, _, _ in bl_candidates:
+        if not getattr(n, "bl_verified", False):
+            continue
+        r_ip = resolve_to_ip(n.host).lower()
+        if is_cloudflare_ip(r_ip):
+            continue
+        sec = n.params.get("security", "").lower().strip()
+        if sec == "tls":
+            stable_bl_uniq.add((n.sni or n.params.get("host") or r_ip).lower().strip())
+        else:
+            stable_bl_uniq.add(r_ip)
+    if len(stable_bl_uniq) >= 10:
         bl_candidates = [it for it in bl_candidates if not getattr(it[0], "bl_recheck_failed", False)]
     stable_wl_cnt = sum(1 for n, _, _, _ in wl_pairs if getattr(n, "wl_verified", False))
     if stable_wl_cnt >= 3:
@@ -451,7 +462,13 @@ def classify_nodes(
     # (не смешиваем с БС-мусором и не забиваем список 15 заведомо нерабочими пустышками)
     wl_verified_cnt = len(wl_pairs)
     bl_verified_ips = {resolve_to_ip(it[0].host).lower() for it in bl_candidates}
-    bl_verified_cnt = len(bl_verified_ips)
+    bl_verified_uniq = {
+        (it[0].sni or it[0].params.get("host") or resolve_to_ip(it[0].host)).lower().strip()
+        if it[0].params.get("security", "").lower().strip() == "tls"
+        else resolve_to_ip(it[0].host).lower()
+        for it in bl_candidates
+    }
+    bl_verified_cnt = len(bl_verified_uniq)
     if tcp_alive_nodes:
         if bl_verified_cnt < 8:
             bl_reserve_added = 0
@@ -581,41 +598,53 @@ def classify_nodes(
     if len(fast_enough_bl) >= 12:
         dedup_bl_candidates = [it for it in dedup_bl_candidates if (not it[2]) or (0 < it[1] <= 4500.0)]
 
-    # Максимум 1 конфиг на один физический IP, до 2 на одну /16 подсеть и жесткий лимит Cloudflare (до 3 шт и 1 на worker-SNI)
+    # Максимум 1 конфиг на физический IP, 1 на TLS/WS-домен (отсекает ProxyIP-клоны типа dulacloud), до 2 на /16 подсеть и жесткий лимит Cloudflare
     bl_limit = 20
     cf_limit = 3
+    ws_limit = 4
     selected_bl = []
     cf_overflow = []
+    ws_overflow = []
     subnet_overflow = []
     overflow_bl = []
     ip_counts: Dict[str, int] = {}
     subnet_counts: Dict[str, int] = {}
-    cf_sni_counts: Dict[str, int] = {}
+    tls_dom_counts: Dict[str, int] = {}
     cf_count = 0
+    ws_count = 0
     for item in dedup_bl_candidates:
-        r_ip = resolve_to_ip(item[0].host).lower()
+        node = item[0]
+        r_ip = resolve_to_ip(node.host).lower()
         is_cf = is_cloudflare_ip(r_ip)
-        cf_host_key = (item[0].sni or item[0].params.get("host") or item[0].host).lower().strip()
+        sec = node.params.get("security", "").lower().strip()
+        net = node.params.get("type", "tcp").lower().strip()
+        dom_key = (node.sni or node.params.get("host") or node.host).lower().strip()
+        if sec == "tls" and dom_key:
+            if tls_dom_counts.get(dom_key, 0) >= 1:
+                continue
         cnt = ip_counts.get(r_ip, 0)
         parts = r_ip.split(".")
         prefix16 = f"{parts[0]}.{parts[1]}" if len(parts) == 4 and all(p.isdigit() for p in parts) else r_ip
         if cnt < 1:
-            if is_cf:
-                if cf_sni_counts.get(cf_host_key, 0) >= 1:
-                    continue
-                if cf_count >= cf_limit:
-                    cf_overflow.append(item)
-                    continue
+            if is_cf and cf_count >= cf_limit:
+                cf_overflow.append(item)
+                continue
+            if not is_cf and net == "ws" and ws_count >= ws_limit:
+                ws_overflow.append(item)
+                continue
             if not is_cf and subnet_counts.get(prefix16, 0) >= 2:
                 subnet_overflow.append(item)
                 continue
             selected_bl.append(item)
             ip_counts[r_ip] = 1
+            if sec == "tls" and dom_key:
+                tls_dom_counts[dom_key] = tls_dom_counts.get(dom_key, 0) + 1
             if not is_cf:
                 subnet_counts[prefix16] = subnet_counts.get(prefix16, 0) + 1
-            if is_cf:
+                if net == "ws":
+                    ws_count += 1
+            else:
                 cf_count += 1
-                cf_sni_counts[cf_host_key] = cf_sni_counts.get(cf_host_key, 0) + 1
             if len(selected_bl) >= bl_limit:
                 break
         else:
@@ -626,14 +655,20 @@ def classify_nodes(
             selected_bl.append(item)
             if len(selected_bl) >= bl_limit:
                 break
+    if len(selected_bl) < 12:
+        for item in ws_overflow:
+            selected_bl.append(item)
+            if len(selected_bl) >= 12:
+                break
     if len(selected_bl) < 10 and cf_count < 4:
         for item in cf_overflow:
-            cf_host_key = (item[0].sni or item[0].params.get("host") or item[0].host).lower().strip()
-            if cf_sni_counts.get(cf_host_key, 0) >= 1:
+            dom_key = (item[0].sni or item[0].params.get("host") or item[0].host).lower().strip()
+            if tls_dom_counts.get(dom_key, 0) >= 1:
                 continue
             selected_bl.append(item)
             cf_count += 1
-            cf_sni_counts[cf_host_key] = 1
+            if dom_key:
+                tls_dom_counts[dom_key] = 1
             if len(selected_bl) >= 10 or cf_count >= 4:
                 break
     if len(selected_bl) < 8:
